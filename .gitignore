@@ -1,0 +1,12 @@
+# Personal PC backups & legacy scripts (never commit machine-specific state)
+backup/
+**/backup/
+legacy/
+*.bak
+*.log
+
+# Build temp artifacts
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store
