@@ -13,6 +13,7 @@ One-click, reversible Windows OS-level gaming optimizations packaged as standalo
    - Creates a Windows System Restore Point **first** (aborts if it fails).
    - Backs up all original values to `backup\original_state.json` in the same folder (never overwrites existing backups).
    - Skips anything already optimized (`[SKIP]`).
+   - Includes **VBS/Hypervisor disable**, **Windows MPO disable** (fixes AMD RDNA3 micro-stutters & high-Hz idle blackouts), **Fortnite High CPU priority (`IFEO`)**, **Windows Defender Fortnite exclusion**, and proven APU-safe scheduler/power/service optimizations.
 3. **Reboot your PC.**
 4. To undo everything back to your exact original values, double-click **`uninstaller.exe`** and reboot.
 

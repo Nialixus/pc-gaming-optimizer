@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     ASUS ROG Ally (RC71L - Ryzen Z1 Extreme) Gaming Optimizer.
     Creates a System Restore Point first, incrementally backs up original values
@@ -108,6 +108,15 @@ function Get-PowerSettingIndex {
     }
 }
 
+function Get-BcdSettingValue {
+    param([Parameter(Mandatory)][string]$Name)
+    $output = (bcdedit /enum '{current}' 2>&1) -join "`n"
+    if ($output -match "(?im)^$([regex]::Escape($Name))\s+(\S+)\s*$") {
+        return $Matches[1].Trim()
+    }
+    return $null
+}
+
 function Ensure-BackupProperty {
     param(
         [Parameter(Mandatory)]$BackupObject,
@@ -130,6 +139,36 @@ function ConvertTo-List {
     return ,$list
 }
 
+function Find-FortniteInstallPaths {
+    $found = New-Object System.Collections.Generic.List[string]
+    $candidates = @(
+        'C:\Program Files\Epic Games\Fortnite',
+        'C:\XboxGames\Fortnite',
+        'C:\Games\Fortnite',
+        'C:\Games\PC\Fortnite',
+        'D:\Epic Games\Fortnite'
+    )
+    foreach ($c in $candidates) {
+        if ((Test-Path -LiteralPath $c) -and -not ($found -contains $c)) {
+            $found.Add($c)
+        }
+    }
+    $manifestsDir = 'C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests'
+    if (Test-Path -LiteralPath $manifestsDir) {
+        Get-ChildItem -LiteralPath $manifestsDir -Filter '*.item' -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $j = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+                if ($j -and $j.DisplayName -like '*Fortnite*' -and $j.InstallLocation -and (Test-Path -LiteralPath $j.InstallLocation)) {
+                    if (-not ($found -contains $j.InstallLocation)) {
+                        $found.Add($j.InstallLocation)
+                    }
+                }
+            } catch {}
+        }
+    }
+    return $found.ToArray()
+}
+
 $BackupDir = Join-Path $WorkDir 'backup'
 $BackupJsonPath = Join-Path $BackupDir 'original_state.json'
 
@@ -144,6 +183,15 @@ $RegistryTargets = @(
     # CPU Power Throttling & Foreground Thread Quantum
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\PowerThrottling'; Name = 'PowerThrottlingOff'; Value = 1; Kind = 'DWord' }
     @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl'; Name = 'Win32PrioritySeparation'; Value = 38; Kind = 'DWord' }
+
+    # Disable VBS registry guard flag (paired with BCD hypervisorlaunchtype off)
+    @{ Path = 'HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard'; Name = 'EnableVirtualizationBasedSecurity'; Value = 0; Kind = 'DWord' }
+
+    # Disable Windows Multi-Plane Overlay (fixes AMD RDNA3 micro-stutter & high-Hz idle blackouts)
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm'; Name = 'OverlayTestMode'; Value = 5; Kind = 'DWord' }
+
+    # Fortnite High CPU Priority at process creation (before anti-cheat locks handle)
+    @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\FortniteClient-Win64-Shipping.exe\PerfOptions'; Name = 'CpuPriorityClass'; Value = 3; Kind = 'DWord' }
 
     # MMCSS Game Scheduler
     @{ Path = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'; Name = 'SystemResponsiveness'; Value = 0; Kind = 'DWord' }
@@ -179,6 +227,11 @@ $RegistryTargets = @(
     @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'; Name = 'VisualFXSetting'; Value = 2; Kind = 'DWord' }
     @{ Path = 'HKCU:\Control Panel\Desktop'; Name = 'MenuShowDelay'; Value = '0'; Kind = 'String' }
     @{ Path = 'HKCU:\Control Panel\Desktop\WindowMetrics'; Name = 'MinAnimate'; Value = '0'; Kind = 'String' }
+)
+
+# === BCD Target (Disables VBS/Hyper-V VM tax; +5-15% CPU FPS on Ryzen APUs) ===
+$BcdTargets = @(
+    @{ Name = 'hypervisorlaunchtype'; TargetValue = 'Off' }
 )
 
 # === Power Plan Targets (AC only) ===
@@ -229,14 +282,18 @@ $StartupNamesToDisable = @(
     'EADM'
 )
 
+# === Windows Defender Process & Detected Folder Exclusions for Fortnite ===
+$DefenderProcessTargets = @('FortniteClient-Win64-Shipping.exe')
+$DefenderPathTargets = @(Find-FortniteInstallPaths)
+
 $TurboSchemeGuid = '6fecc5ae-f350-48a5-b669-b472cb895ccf'
 
 Write-Host '============================================================' -ForegroundColor Cyan
-Write-Host '   ROG Ally Z1 Extreme - Gaming Optimizer (Reversible)      ' -ForegroundColor Cyan
+Write-Host '   ROG Ally Z1 Extreme - Gaming Optimizer (VBS/MPO/IFEO)    ' -ForegroundColor Cyan
 Write-Host '============================================================' -ForegroundColor Cyan
 
 # 1. Create System Restore Point FIRST
-Write-Host "`n[1/6] Creating Windows System Restore Point..." -ForegroundColor Green
+Write-Host "`n[1/7] Creating Windows System Restore Point..." -ForegroundColor Green
 try {
     Enable-ComputerRestore -Drive 'C:\' -ErrorAction SilentlyContinue
     $srFreqKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore'
@@ -251,7 +308,7 @@ try {
 }
 
 # 2. Incremental Backup (preserves existing originals)
-Write-Host "`n[2/6] Backing up original settings..." -ForegroundColor Green
+Write-Host "`n[2/7] Backing up original settings..." -ForegroundColor Green
 if (-not (Test-Path -LiteralPath $BackupDir)) {
     New-Item -Path $BackupDir -ItemType Directory -Force | Out-Null
 }
@@ -273,6 +330,8 @@ if (Test-Path -LiteralPath $BackupJsonPath) {
         StartupRunEntries    = @()
         Services             = @()
         ScheduledTasks       = @()
+        BcdSettings          = @()
+        DefenderExclusions   = @()
     }
 }
 
@@ -281,6 +340,8 @@ Ensure-BackupProperty -BackupObject $backup -Name 'Registry' -DefaultValue @()
 Ensure-BackupProperty -BackupObject $backup -Name 'StartupRunEntries' -DefaultValue @()
 Ensure-BackupProperty -BackupObject $backup -Name 'Services' -DefaultValue @()
 Ensure-BackupProperty -BackupObject $backup -Name 'ScheduledTasks' -DefaultValue @()
+Ensure-BackupProperty -BackupObject $backup -Name 'BcdSettings' -DefaultValue @()
+Ensure-BackupProperty -BackupObject $backup -Name 'DefenderExclusions' -DefaultValue @()
 
 $added = 0
 
@@ -343,11 +404,51 @@ foreach ($tt in $ScheduledTaskTargets) {
 }
 $backup.ScheduledTasks = $taskList.ToArray()
 
+$bcdList = ConvertTo-List $backup.BcdSettings
+foreach ($bt in $BcdTargets) {
+    if ($null -eq ($bcdList | Where-Object { $_.Name -eq $bt.Name } | Select-Object -First 1)) {
+        $cur = Get-BcdSettingValue -Name $bt.Name
+        $bcdList.Add([PSCustomObject]@{
+            Name          = $bt.Name
+            Exists        = ($null -ne $cur)
+            OriginalValue = $cur
+        })
+        $added++
+    }
+}
+$backup.BcdSettings = $bcdList.ToArray()
+
+$mpPref = Get-MpPreference -ErrorAction SilentlyContinue
+$existingExclProcs = if ($mpPref -and $mpPref.ExclusionProcess) { @($mpPref.ExclusionProcess) } else { @() }
+$existingExclPaths = if ($mpPref -and $mpPref.ExclusionPath) { @($mpPref.ExclusionPath) } else { @() }
+$defList = ConvertTo-List $backup.DefenderExclusions
+foreach ($proc in $DefenderProcessTargets) {
+    if ($null -eq ($defList | Where-Object { $_.Type -eq 'Process' -and $_.Value -eq $proc } | Select-Object -First 1)) {
+        $defList.Add([PSCustomObject]@{
+            Type         = 'Process'
+            Value        = $proc
+            AlreadyExist = ($existingExclProcs -contains $proc)
+        })
+        $added++
+    }
+}
+foreach ($p in $DefenderPathTargets) {
+    if ($null -eq ($defList | Where-Object { $_.Type -eq 'Path' -and $_.Value -eq $p } | Select-Object -First 1)) {
+        $defList.Add([PSCustomObject]@{
+            Type         = 'Path'
+            Value        = $p
+            AlreadyExist = ($existingExclPaths -contains $p)
+        })
+        $added++
+    }
+}
+$backup.DefenderExclusions = $defList.ToArray()
+
 $backup | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $BackupJsonPath -Encoding UTF8
 Write-Host "  [OK] Backup saved to $BackupJsonPath (+$added new entries)." -ForegroundColor Green
 
-# 3. Registry Optimizations
-Write-Host "`n[3/6] Applying scheduler, power throttling, policy & DWM tweaks..." -ForegroundColor Green
+# 3. Registry Optimizations (MPO, IFEO, VBS, MMCSS, DWM, Policies)
+Write-Host "`n[3/7] Applying MPO, Fortnite IFEO, scheduler, policy & DWM tweaks..." -ForegroundColor Green
 foreach ($t in $RegistryTargets) {
     if (Test-RegistryValueMatches -Path $t.Path -Name $t.Name -TargetValue $t.Value -Kind $t.Kind) {
         Write-Host "  [SKIP] $($t.Name) already optimized." -ForegroundColor DarkGray
@@ -361,8 +462,22 @@ foreach ($t in $RegistryTargets) {
     }
 }
 
-# 4. Turbo Power Plan (AC)
-Write-Host "`n[4/6] Applying Turbo power plan & AC CPU/NVMe settings..." -ForegroundColor Green
+# 4. Disable VBS / Hypervisor Launch (BCD) + Power Plan (AC)
+Write-Host "`n[4/7] Disabling VBS Hypervisor & applying AC CPU/NVMe settings..." -ForegroundColor Green
+foreach ($bt in $BcdTargets) {
+    $cur = Get-BcdSettingValue -Name $bt.Name
+    if ($null -ne $cur -and $cur.ToLower() -eq $bt.TargetValue.ToLower()) {
+        Write-Host "  [SKIP] BCD $($bt.Name) already $($bt.TargetValue)." -ForegroundColor DarkGray
+    } else {
+        try {
+            bcdedit /set $bt.Name $bt.TargetValue.ToLower() | Out-Null
+            Write-Host "  [OK] BCD $($bt.Name) -> $($bt.TargetValue) (disables VBS VM overhead)"
+        } catch {
+            Write-Host "  [WARN] Skipped BCD $($bt.Name): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+
 $activeLine = (powercfg /getactivescheme) -join ' '
 $schemes = (powercfg /list) -join "`n"
 if ($schemes -match [regex]::Escape($TurboSchemeGuid)) {
@@ -391,7 +506,7 @@ foreach ($pt in $PowerTargets) {
 if ($powerChanged) { powercfg /setactive SCHEME_CURRENT | Out-Null }
 
 # 5. Services & Scheduled Tasks
-Write-Host "`n[5/6] Disabling non-essential background services & tasks..." -ForegroundColor Green
+Write-Host "`n[5/7] Disabling non-essential background services & tasks..." -ForegroundColor Green
 foreach ($svcName in $ServiceTargets) {
     $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
     if ($null -eq $svc) { continue }
@@ -418,8 +533,35 @@ foreach ($tt in $ScheduledTaskTargets) {
     }
 }
 
-# 6. Startup Apps & DNS Flush
-Write-Host "`n[6/6] Disabling heavy startup entries & flushing DNS..." -ForegroundColor Green
+# 6. Windows Defender Exclusions for Fortnite (prevents mid-game scan stutters)
+Write-Host "`n[6/7] Adding Windows Defender exclusions for Fortnite..." -ForegroundColor Green
+foreach ($proc in $DefenderProcessTargets) {
+    if ($existingExclProcs -contains $proc) {
+        Write-Host "  [SKIP] Defender process exclusion already set: $proc" -ForegroundColor DarkGray
+    } else {
+        try {
+            Add-MpPreference -ExclusionProcess $proc -ErrorAction Stop
+            Write-Host "  [OK] Added Defender process exclusion: $proc"
+        } catch {
+            Write-Host "  [WARN] Could not add Defender exclusion ($proc) — Tamper Protection may require adding it in Windows Security UI." -ForegroundColor Yellow
+        }
+    }
+}
+foreach ($p in $DefenderPathTargets) {
+    if ($existingExclPaths -contains $p) {
+        Write-Host "  [SKIP] Defender path exclusion already set: $p" -ForegroundColor DarkGray
+    } else {
+        try {
+            Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            Write-Host "  [OK] Added Defender folder exclusion: $p"
+        } catch {
+            Write-Host "  [WARN] Could not add Defender folder exclusion ($p): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+}
+
+# 7. Startup Apps & DNS Flush
+Write-Host "`n[7/7] Disabling heavy startup entries & flushing DNS..." -ForegroundColor Green
 foreach ($name in $StartupNamesToDisable) {
     $entry = Get-Item -LiteralPath $StartupRunPath -ErrorAction SilentlyContinue
     if ($null -ne $entry -and ($entry.GetValueNames() -contains $name)) {
@@ -433,7 +575,7 @@ ipconfig /flushdns | Out-Null
 Write-Host '  [OK] Flushed DNS resolver cache.'
 
 Write-Host "`n============================================================" -ForegroundColor Cyan
-Write-Host '  Done! Reboot your ROG Ally to apply all optimizations.    ' -ForegroundColor Cyan
+Write-Host '  Done! REBOOT your ROG Ally so VBS & MPO turn off cleanly. ' -ForegroundColor Cyan
 Write-Host '  To undo everything anytime, run uninstaller.exe.          ' -ForegroundColor Yellow
 Write-Host '============================================================' -ForegroundColor Cyan
 Read-Host 'Press Enter to exit'

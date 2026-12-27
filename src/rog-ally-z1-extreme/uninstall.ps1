@@ -62,19 +62,19 @@ $backup = Get-Content -LiteralPath $BackupJsonPath -Raw -Encoding UTF8 | Convert
 Write-Host "Restoring original state captured at: $($backup.CreatedAt)`n" -ForegroundColor Green
 
 # 1. Registry
-Write-Host '[1/7] Restoring Windows registry settings...' -ForegroundColor Green
+Write-Host '[1/8] Restoring Windows registry settings...' -ForegroundColor Green
 foreach ($entry in @($backup.Registry)) {
     if ($null -ne $entry) { Restore-RegistryEntry -Entry $entry }
 }
 
 # 2. Startup entries
-Write-Host "`n[2/7] Restoring startup apps..." -ForegroundColor Green
+Write-Host "`n[2/8] Restoring startup apps..." -ForegroundColor Green
 foreach ($entry in @($backup.StartupRunEntries)) {
     if ($null -ne $entry) { Restore-RegistryEntry -Entry $entry }
 }
 
 # 3. Power plan & settings
-Write-Host "`n[3/7] Restoring power plan & power settings..." -ForegroundColor Green
+Write-Host "`n[3/8] Restoring power plan & power settings..." -ForegroundColor Green
 if (-not [string]::IsNullOrWhiteSpace($backup.ActivePowerPlanGuid)) {
     powercfg /setactive $backup.ActivePowerPlanGuid | Out-Null
     Write-Host "  [OK] Power plan restored to GUID: $($backup.ActivePowerPlanGuid)"
@@ -90,7 +90,7 @@ if ($backup.PSObject.Properties.Name -contains 'PowerSettings' -and $null -ne $b
 }
 
 # 4. Services
-Write-Host "`n[4/7] Restoring background services..." -ForegroundColor Green
+Write-Host "`n[4/8] Restoring background services..." -ForegroundColor Green
 foreach ($svcBackup in @($backup.Services)) {
     if ($null -eq $svcBackup) { continue }
     $svc = Get-Service -Name $svcBackup.Name -ErrorAction SilentlyContinue
@@ -103,8 +103,8 @@ foreach ($svcBackup in @($backup.Services)) {
     }
 }
 
-# 5. Scheduled Tasks (if recorded)
-Write-Host "`n[5/7] Restoring scheduled tasks..." -ForegroundColor Green
+# 5. Scheduled Tasks
+Write-Host "`n[5/8] Restoring scheduled tasks..." -ForegroundColor Green
 if ($backup.PSObject.Properties.Name -contains 'ScheduledTasks' -and $null -ne $backup.ScheduledTasks) {
     foreach ($tb in @($backup.ScheduledTasks)) {
         if ($null -eq $tb) { continue }
@@ -118,7 +118,7 @@ if ($backup.PSObject.Properties.Name -contains 'ScheduledTasks' -and $null -ne $
 }
 
 # 6. Network Adapter Properties (if recorded from older v2 runs)
-Write-Host "`n[6/7] Restoring network adapter settings (if present)..." -ForegroundColor Green
+Write-Host "`n[6/8] Restoring network adapter settings (if present)..." -ForegroundColor Green
 if ($backup.PSObject.Properties.Name -contains 'NetAdapterProperties' -and $null -ne $backup.NetAdapterProperties) {
     $restarted = @{}
     foreach ($nb in @($backup.NetAdapterProperties)) {
@@ -134,8 +134,8 @@ if ($backup.PSObject.Properties.Name -contains 'NetAdapterProperties' -and $null
     Write-Host '  [i] No network adapter backups recorded.' -ForegroundColor DarkGray
 }
 
-# 7. BCD Settings (if recorded from older v2 runs)
-Write-Host "`n[7/7] Restoring BCD timer settings (if present)..." -ForegroundColor Green
+# 7. BCD Settings (Hypervisor / VBS & any older entries)
+Write-Host "`n[7/8] Restoring BCD settings..." -ForegroundColor Green
 if ($backup.PSObject.Properties.Name -contains 'BcdSettings' -and $null -ne $backup.BcdSettings) {
     foreach ($bb in @($backup.BcdSettings)) {
         if ($null -eq $bb) { continue }
@@ -153,6 +153,27 @@ if ($backup.PSObject.Properties.Name -contains 'BcdSettings' -and $null -ne $bac
     }
 } else {
     Write-Host '  [i] No BCD backups recorded.' -ForegroundColor DarkGray
+}
+
+# 8. Defender Exclusions (remove only what installer added)
+Write-Host "`n[8/8] Restoring Windows Defender exclusions..." -ForegroundColor Green
+if ($backup.PSObject.Properties.Name -contains 'DefenderExclusions' -and $null -ne $backup.DefenderExclusions) {
+    foreach ($de in @($backup.DefenderExclusions)) {
+        if ($null -eq $de -or $de.AlreadyExist) { continue }
+        try {
+            if ($de.Type -eq 'Process') {
+                Remove-MpPreference -ExclusionProcess $de.Value -ErrorAction Stop
+                Write-Host "  [OK] Removed Defender process exclusion: $($de.Value)"
+            } elseif ($de.Type -eq 'Path') {
+                Remove-MpPreference -ExclusionPath $de.Value -ErrorAction Stop
+                Write-Host "  [OK] Removed Defender path exclusion: $($de.Value)"
+            }
+        } catch {
+            Write-Host "  [WARN] Could not remove Defender exclusion ($($de.Value)): $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+} else {
+    Write-Host '  [i] No Defender exclusion backups recorded.' -ForegroundColor DarkGray
 }
 
 Write-Host "`n============================================================" -ForegroundColor Cyan
